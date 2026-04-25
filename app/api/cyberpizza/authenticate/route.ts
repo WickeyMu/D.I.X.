@@ -1,69 +1,72 @@
 import { NextResponse } from "next/server";
 import { ethers } from "ethers";
 
-type CredentialPayload = {
-  issuer?: unknown;
-  issuedAt?: unknown;
-  credentialSubject?: {
-    name?: unknown;
-    age?: unknown;
-    shippingAddress?: unknown;
-  };
-};
-
 type AuthBody = {
-  message?: unknown;
-  actionSignature?: unknown;
-  address?: unknown;
-  credential?: {
-    credential?: CredentialPayload;
-    issuerSignature?: unknown;
-    issuerAddress?: unknown;
+  intentMessage?: unknown;
+  intentSignature?: unknown;
+  userAddress?: unknown;
+  govCredential?: {
+    credentialData?: {
+      name?: unknown;
+      address?: unknown;
+      birthday?: unknown;
+      age?: unknown;
+      gender?: unknown;
+      issuedAt?: unknown;
+      payloadHash?: unknown;
+    };
+    governmentSignature?: unknown;
+    governmentAddress?: unknown;
   };
 };
 
 function isValidBody(body: AuthBody): body is {
-  message: string;
-  actionSignature: string;
-  address: string;
-  credential: {
-    credential: {
-      issuer: string;
+  intentMessage: string;
+  intentSignature: string;
+  userAddress: string;
+  govCredential: {
+    credentialData: {
+      name: string;
+      address: string;
+      birthday: string;
+      age: number;
+      gender: "female" | "male" | "non-binary" | "prefer-not-to-say";
       issuedAt: string;
-      credentialSubject: {
-        name: string;
-        age: number;
-        shippingAddress: string;
-      };
+      payloadHash: string;
     };
-    issuerSignature: string;
-    issuerAddress: string;
+    governmentSignature: string;
+    governmentAddress: string;
   };
 } {
-  const rawCredential = body.credential?.credential;
-  const rawSubject = rawCredential?.credentialSubject;
+  const rawCredential = body.govCredential?.credentialData;
 
   return (
-    typeof body.message === "string" &&
-    body.message.length > 0 &&
-    typeof body.actionSignature === "string" &&
-    body.actionSignature.length > 0 &&
-    typeof body.address === "string" &&
-    ethers.isAddress(body.address) &&
-    typeof rawCredential?.issuer === "string" &&
-    rawCredential.issuer.length > 0 &&
+    typeof body.intentMessage === "string" &&
+    body.intentMessage.length > 0 &&
+    typeof body.intentSignature === "string" &&
+    body.intentSignature.length > 0 &&
+    typeof body.userAddress === "string" &&
+    ethers.isAddress(body.userAddress) &&
+    typeof rawCredential?.name === "string" &&
+    rawCredential.name.length > 0 &&
+    typeof rawCredential?.address === "string" &&
+    rawCredential.address.length > 0 &&
+    typeof rawCredential?.birthday === "string" &&
+    rawCredential.birthday.length > 0 &&
+    typeof rawCredential?.age === "number" &&
+    Number.isFinite(rawCredential.age) &&
+    (rawCredential.gender === "female" ||
+      rawCredential.gender === "male" ||
+      rawCredential.gender === "non-binary" ||
+      rawCredential.gender === "prefer-not-to-say") &&
     typeof rawCredential?.issuedAt === "string" &&
     rawCredential.issuedAt.length > 0 &&
-    typeof rawSubject?.name === "string" &&
-    rawSubject.name.length > 0 &&
-    typeof rawSubject?.age === "number" &&
-    Number.isFinite(rawSubject.age) &&
-    typeof rawSubject?.shippingAddress === "string" &&
-    rawSubject.shippingAddress.length > 0 &&
-    typeof body.credential?.issuerSignature === "string" &&
-    body.credential.issuerSignature.length > 0 &&
-    typeof body.credential?.issuerAddress === "string" &&
-    ethers.isAddress(body.credential.issuerAddress)
+    typeof rawCredential?.payloadHash === "string" &&
+    rawCredential.payloadHash.length > 0 &&
+    typeof body.govCredential?.governmentSignature === "string" &&
+    body.govCredential.governmentSignature.length > 0 &&
+    typeof body.govCredential?.governmentAddress === "string" &&
+    ethers.isAddress(body.govCredential.governmentAddress)
   );
 }
 
@@ -83,44 +86,51 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         error:
-          "Invalid request body. Expected message, actionSignature, address, and credential.",
+          "Invalid request body. Expected intentSignature, userAddress, and identity vault credential.",
       },
       { status: 400 }
     );
   }
 
   try {
-    const recoveredActionSigner = ethers.verifyMessage(
-      body.message,
-      body.actionSignature
+    const recoveredIntentSigner = ethers.verifyMessage(
+      body.intentMessage,
+      body.intentSignature
     );
-    const actionSignerMatches =
-      recoveredActionSigner.toLowerCase() === body.address.toLowerCase();
+    const intentMatchesUser =
+      recoveredIntentSigner.toLowerCase() === body.userAddress.toLowerCase();
 
-    if (!actionSignerMatches) {
+    if (!intentMatchesUser) {
       return NextResponse.json(
-        { error: "Unauthorized. Action signature does not match user wallet." },
+        { error: "Unauthorized. Intent signature does not match user wallet." },
         { status: 401 }
       );
     }
 
-    const credentialMessage = JSON.stringify(body.credential.credential);
-    const recoveredIssuer = ethers.verifyMessage(
-      credentialMessage,
-      body.credential.issuerSignature
+    const serializedCredential = JSON.stringify(body.govCredential.credentialData);
+    const recoveredGovernmentSigner = ethers.verifyMessage(
+      serializedCredential,
+      body.govCredential.governmentSignature
     );
-    const issuerMatches =
-      recoveredIssuer.toLowerCase() === body.credential.issuerAddress.toLowerCase();
+    const governmentMatches =
+      recoveredGovernmentSigner.toLowerCase() ===
+      body.govCredential.governmentAddress.toLowerCase();
 
-    if (!issuerMatches) {
+    if (!governmentMatches) {
       return NextResponse.json(
-        { error: "Unauthorized. Credential signature is not from trusted issuer." },
+        { error: "Unauthorized. Identity vault credential signature verification failed." },
         { status: 401 }
       );
     }
 
-    const destinationAddress =
-      body.credential.credential.credentialSubject.shippingAddress;
+    if (body.govCredential.credentialData.age < 18) {
+      return NextResponse.json(
+        { error: "Unauthorized. Holder age requirement not satisfied." },
+        { status: 401 }
+      );
+    }
+
+    const destinationAddress = body.govCredential.credentialData.address;
 
     return NextResponse.json(
       {

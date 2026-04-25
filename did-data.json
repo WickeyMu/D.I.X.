@@ -1,0 +1,13 @@
+{
+  "identityBySubject": {},
+  "onchainHashBySubject": {},
+  "authChallengeBySubject": {
+    "0xa95d7c7126b6d398e1b4f2cdcf58e480927cb355": {
+      "nonce": "b0324e11459ccd77a6915f0b82e92b4c",
+      "issuedAt": "2026-04-25T06:22:15.566Z",
+      "expiresAt": "2026-04-25T06:27:15.566Z",
+      "used": true
+    }
+  },
+  "permissionsBySubject": {}
+}

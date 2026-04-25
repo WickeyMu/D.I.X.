@@ -1,11 +1,13 @@
 "use client";
 
+import Link from "next/link";
 import { FormEvent, useMemo, useState } from "react";
 import { ethers } from "ethers";
 import {
   BadgeCheck,
   Bot,
   KeyRound,
+  Landmark,
   ShieldCheck,
   ShieldEllipsis,
   Wallet,
@@ -21,56 +23,70 @@ declare global {
 }
 
 type TerminalLevel = "info" | "success" | "error";
+type ActiveTab = "delegator" | "identity-vault";
+type GenderOption = "female" | "male" | "non-binary" | "prefer-not-to-say";
 
 type TerminalEntry = {
   level: TerminalLevel;
   text: string;
 };
 
-type CredentialSubject = {
-  name: string;
-  age: number;
-  shippingAddress: string;
-};
-
-type VerifiableCredential = {
-  credential: {
-    issuer: string;
+type GovCredential = {
+  credentialData: {
+    name: string;
+    address: string;
+    birthday: string;
+    age: number;
+    gender: GenderOption;
     issuedAt: string;
-    credentialSubject: CredentialSubject;
+    payloadHash: string;
   };
-  issuerSignature: string;
-  issuerAddress: string;
+  governmentSignature: string;
+  governmentAddress: string;
 };
 
-type ActiveTab = "delegator" | "identity-vault";
+const IDENTITY_VAULT_STORAGE_KEY = "identity_vault_credential";
 
-const CREDENTIAL_STORAGE_KEY = "dix_verifiable_credential";
-
-function loadStoredCredential(): VerifiableCredential | null {
+function loadStoredGovCredential(): GovCredential | null {
   if (typeof window === "undefined") {
     return null;
   }
-
-  const stored = window.localStorage.getItem(CREDENTIAL_STORAGE_KEY);
-  if (!stored) {
+  const raw = window.localStorage.getItem(IDENTITY_VAULT_STORAGE_KEY);
+  if (!raw) {
     return null;
   }
-
   try {
-    const parsed = JSON.parse(stored) as VerifiableCredential;
+    const parsed = JSON.parse(raw) as GovCredential;
     if (
-      parsed?.credential?.credentialSubject?.shippingAddress &&
-      parsed?.issuerAddress &&
-      parsed?.issuerSignature
+      parsed?.credentialData?.name &&
+      parsed?.credentialData?.address &&
+      parsed?.credentialData?.birthday &&
+      typeof parsed.credentialData.age === "number" &&
+      parsed?.credentialData?.gender &&
+      parsed?.governmentSignature &&
+      parsed?.governmentAddress
     ) {
       return parsed;
     }
   } catch {
-    window.localStorage.removeItem(CREDENTIAL_STORAGE_KEY);
+    window.localStorage.removeItem(IDENTITY_VAULT_STORAGE_KEY);
   }
-
   return null;
+}
+
+function calculateAgeFromBirthday(birthday: string): number | null {
+  const date = new Date(`${birthday}T00:00:00.000Z`);
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
+  const now = new Date();
+  let age = now.getUTCFullYear() - date.getUTCFullYear();
+  const monthDelta = now.getUTCMonth() - date.getUTCMonth();
+  const dayDelta = now.getUTCDate() - date.getUTCDate();
+  if (monthDelta < 0 || (monthDelta === 0 && dayDelta < 0)) {
+    age -= 1;
+  }
+  return age;
 }
 
 function shortAddress(address: string | null): string {
@@ -94,29 +110,32 @@ function makeNonce(): string {
 }
 
 export default function Home() {
+  const bootCredential = loadStoredGovCredential();
   const [activeTab, setActiveTab] = useState<ActiveTab>("delegator");
   const [address, setAddress] = useState<string | null>(null);
-  const [command, setCommand] = useState("Order me a pizza from CyberPizza");
-  const [lastMessage, setLastMessage] = useState<string>("");
-  const [lastSignature, setLastSignature] = useState<string>("");
-  const [apiResult, setApiResult] = useState<string>("");
-  const [credential, setCredential] = useState<VerifiableCredential | null>(() =>
-    loadStoredCredential()
-  );
+  const [command, setCommand] = useState("Order Pizza from CyberPizza");
   const [name, setName] = useState("");
-  const [age, setAge] = useState("");
-  const [shippingAddress, setShippingAddress] = useState("");
-  const [issuerStatus, setIssuerStatus] = useState(() =>
-    loadStoredCredential()
-      ? "credential restored from identity vault."
-      : ""
+  const [residentialAddress, setResidentialAddress] = useState("");
+  const [birthday, setBirthday] = useState("");
+  const [gender, setGender] = useState<GenderOption>("prefer-not-to-say");
+  const [portalStatus, setPortalStatus] = useState(
+    bootCredential ? "identity vault credential restored from secure local storage." : ""
   );
-  const [isIssuingCredential, setIsIssuingCredential] = useState(false);
+  const [govCredential, setGovCredential] = useState<GovCredential | null>(bootCredential);
+  const [lastIntentMessage, setLastIntentMessage] = useState("");
+  const [lastIntentSignature, setLastIntentSignature] = useState("");
+  const [apiResult, setApiResult] = useState("");
+  const [isIssuing, setIsIssuing] = useState(false);
   const [isWorking, setIsWorking] = useState(false);
   const [logs, setLogs] = useState<TerminalEntry[]>([
     { level: "info", text: "System online. Awaiting wallet handshake..." },
-    ...(loadStoredCredential()
-      ? [{ level: "success" as const, text: "Identity Vault restored a verifiable credential from localStorage." }]
+    ...(bootCredential
+      ? [
+          {
+            level: "success" as const,
+            text: "Identity Vault restored from localStorage.",
+          },
+        ]
       : []),
   ]);
 
@@ -137,128 +156,134 @@ export default function Home() {
       const accounts = (await window.ethereum.request({
         method: "eth_requestAccounts",
       })) as string[];
-
       const nextAddress = accounts?.[0] ?? null;
       if (!nextAddress) {
         pushLog("error", "No wallet account returned.");
         return;
       }
-
       setAddress(nextAddress);
       pushLog("success", `Wallet connected: ${shortAddress(nextAddress)}`);
-      pushLog("info", `Mock identity score generated: ${makeIdentityScore(nextAddress)}`);
+      pushLog("info", `Identity score generated: ${makeIdentityScore(nextAddress)}`);
     } catch {
       pushLog("error", "Wallet connection rejected by user.");
     }
   }
 
-  async function issueCredential(event: FormEvent<HTMLFormElement>): Promise<void> {
+  async function issueIdentityVaultCredential(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (isIssuingCredential) {
+    if (isIssuing) {
       return;
     }
 
-    const parsedAge = Number(age);
-    if (!name.trim() || !shippingAddress.trim() || !Number.isInteger(parsedAge)) {
-      setIssuerStatus("Enter valid name, age, and shipping address.");
-      pushLog("error", "Identity Vault validation failed before issuer call.");
+    const calculatedAge = calculateAgeFromBirthday(birthday);
+    if (!name.trim() || !residentialAddress.trim() || !birthday.trim()) {
+      setPortalStatus("Provide name, address, birthday, and gender.");
+      pushLog("error", "Identity Vault input validation failed.");
+      return;
+    }
+    if (calculatedAge === null || calculatedAge < 0 || calculatedAge > 120) {
+      setPortalStatus("Provide a valid birthday. Age must be between 0 and 120.");
+      pushLog("error", "Identity Vault rejected invalid birthday.");
       return;
     }
 
-    setIsIssuingCredential(true);
-    setIssuerStatus("");
-
+    setIsIssuing(true);
+    setPortalStatus("");
     try {
-      pushLog("info", "Submitting identity data to Global AI Notary...");
-      const response = await fetch("/api/issuer/verify", {
+      pushLog("info", "Sending identity packet to Identity Vault issuer...");
+      const response = await fetch("/api/identity-vault/issue", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
           name: name.trim(),
-          age: parsedAge,
-          shippingAddress: shippingAddress.trim(),
+          address: residentialAddress.trim(),
+          birthday,
+          gender,
         }),
       });
 
       const result = (await response.json()) as {
-        credential?: VerifiableCredential["credential"];
-        issuerSignature?: string;
-        issuerAddress?: string;
+        credentialData?: GovCredential["credentialData"];
+        governmentSignature?: string;
+        governmentAddress?: string;
         error?: string;
       };
 
-      if (!response.ok || !result.credential || !result.issuerSignature || !result.issuerAddress) {
-        const errorText = result.error ?? "Issuer failed to create credential.";
-        setIssuerStatus(errorText);
-        pushLog("error", `Issuer verification failed: ${errorText}`);
+      if (
+        !response.ok ||
+        !result.credentialData ||
+        !result.governmentSignature ||
+        !result.governmentAddress
+      ) {
+        const errorText = result.error ?? "identity vault issuance failed.";
+        setPortalStatus(errorText);
+        pushLog("error", `Identity Vault rejected request: ${errorText}`);
         return;
       }
 
-      const nextCredential: VerifiableCredential = {
-        credential: result.credential,
-        issuerSignature: result.issuerSignature,
-        issuerAddress: result.issuerAddress,
+      const credential: GovCredential = {
+        credentialData: result.credentialData,
+        governmentSignature: result.governmentSignature,
+        governmentAddress: result.governmentAddress,
       };
 
-      localStorage.setItem(CREDENTIAL_STORAGE_KEY, JSON.stringify(nextCredential));
-      setCredential(nextCredential);
-      setIssuerStatus("Verifiable credential minted and stored in Identity Vault.");
-      pushLog("success", "Issuer signed credential payload.");
-      pushLog("success", `Credential stored locally with issuer ${shortAddress(result.issuerAddress)}.`);
+      window.localStorage.setItem(IDENTITY_VAULT_STORAGE_KEY, JSON.stringify(credential));
+      setGovCredential(credential);
+      setPortalStatus("identity vault credential issued and secured in local storage.");
+      pushLog("success", "Identity Vault signed credential hash payload.");
+      pushLog("success", `Credential stored locally (issuer ${shortAddress(result.governmentAddress)}).`);
     } catch {
-      setIssuerStatus("Network error while contacting issuer.");
-      pushLog("error", "Issuer request failed due to network or runtime error.");
+      setPortalStatus("network error while contacting identity vault api.");
+      pushLog("error", "Identity Vault issuance request failed.");
     } finally {
-      setIsIssuingCredential(false);
+      setIsIssuing(false);
     }
   }
 
-  async function delegateIdentity(event: FormEvent<HTMLFormElement>): Promise<void> {
+  async function delegateIntent(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (isWorking) {
       return;
     }
     if (!address) {
-      pushLog("error", "connect wallet before delegating.");
+      pushLog("error", "Connect wallet before delegating intent.");
       return;
     }
     if (!command.trim()) {
-      pushLog("error", "chat command cannot be empty.");
+      pushLog("error", "Intent command cannot be empty.");
+      return;
+    }
+    if (!govCredential) {
+      pushLog("error", "Missing identity vault credential. Open Identity Vault first.");
+      setApiResult("Missing identity vault credential. Issue one first.");
       return;
     }
     if (!window.ethereum) {
-      pushLog("error", "ethereum provider unavailable.");
-      return;
-    }
-    if (!credential) {
-      pushLog("error", "no verifiable credential found. issue one in identity vault.");
-      setApiResult("Missing verifiable credential. Open Identity Vault first.");
+      pushLog("error", "Ethereum provider unavailable.");
       return;
     }
 
     setIsWorking(true);
     setApiResult("");
-
-    const nonce = makeNonce();
-    const scopedMessage = `Authorize AI Agent to log into CyberPizza. Action: ${command.trim()}. Nonce: ${nonce}`;
-    setLastMessage(scopedMessage);
+    const intentMessage = `Authorize AI Agent. Intent: ${command.trim()}. Nonce: ${makeNonce()}`;
+    setLastIntentMessage(intentMessage);
 
     try {
-      pushLog("info", "Requesting signature from wallet...");
-      pushLog("info", `Message scope: ${scopedMessage}`);
+      pushLog("info", "Requesting one-time intent signature from MetaMask...");
+      pushLog("info", `Intent scope: ${intentMessage}`);
       const provider = new ethers.BrowserProvider(window.ethereum);
       const signer = await provider.getSigner();
-      const signature = await signer.signMessage(scopedMessage);
-      setLastSignature(signature);
-      pushLog("success", `Signature generated: ${signature.slice(0, 18)}...`);
-      pushLog("info", "Loading verifiable credential from local identity vault...");
+      const intentSignature = await signer.signMessage(intentMessage);
+      setLastIntentSignature(intentSignature);
+      pushLog("success", `Intent signature generated: ${intentSignature.slice(0, 18)}...`);
+      pushLog("info", "Attaching identity vault credential to verifier payload...");
       pushLog(
         "info",
-        `Credential subject loaded for ${credential.credential.credentialSubject.name}.`
+        `Credential holder: ${govCredential.credentialData.name}, age ${govCredential.credentialData.age}.`
       );
-      pushLog("info", "Sending payload to CyberPizza API...");
+      pushLog("info", "Calling CyberPizza verifier for dual cryptographic checks...");
 
       const response = await fetch("/api/cyberpizza/authenticate", {
         method: "POST",
@@ -266,28 +291,29 @@ export default function Home() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          message: scopedMessage,
-          actionSignature: signature,
-          address,
-          credential,
+          intentMessage,
+          intentSignature,
+          userAddress: address,
+          govCredential,
         }),
       });
 
       const result = (await response.json()) as { message?: string; error?: string };
       if (!response.ok) {
-        const errorText = result.error ?? "Authentication failed.";
+        const errorText = result.error ?? "authentication failed.";
         setApiResult(errorText);
-        pushLog("error", `Verification failed: ${errorText}`);
+        pushLog("error", `Verifier rejected request: ${errorText}`);
         return;
       }
 
       const successText = result.message ?? "Authentication successful.";
       setApiResult(successText);
-      pushLog("success", "Action signature verified against connected wallet.");
-      pushLog("success", "Credential signature verified against issuer address.");
-      pushLog("success", "CyberPizza accepted delegated identity.");
+      pushLog("success", "Check 1 passed: intent signature matches userAddress.");
+      pushLog("success", "Check 2 passed: identity vault signature matches government public key.");
+      pushLog("success", "Check 3 passed: age gate satisfied (>= 18).");
+      pushLog("success", "CyberPizza accepted delegation and dispatched order.");
     } catch {
-      setApiResult("Signing failed or request aborted.");
+      setApiResult("delegation flow aborted.");
       pushLog("error", "Operation aborted before verification.");
     } finally {
       setIsWorking(false);
@@ -301,11 +327,23 @@ export default function Home() {
   };
 
   return (
-    <main className="min-h-screen bg-[#060714] px-4 py-8 text-slate-100 md:px-8">
+    <main className="min-h-screen bg-[radial-gradient(ellipse_at_top,_#1f2937,_#0b1220_45%,_#060914)] px-4 py-8 text-slate-100 md:px-8">
+      <div className="mx-auto mb-6 flex w-full max-w-7xl items-center justify-between rounded-2xl border border-indigo-400/30 bg-slate-900/55 px-5 py-3 shadow-[0_8px_40px_rgba(79,70,229,0.2)] backdrop-blur-xl">
+        <p className="text-sm text-indigo-100">decentralized ai identity delegator</p>
+        <div className="flex items-center gap-3 text-xs">
+          <Link href="/" className="rounded-lg border border-indigo-300/50 px-3 py-2 text-indigo-100">
+            dashboard
+          </Link>
+          <Link href="/docs" className="rounded-lg border border-sky-300/50 px-3 py-2 text-sky-100">
+            docs
+          </Link>
+        </div>
+      </div>
+
       <div className="mx-auto grid w-full max-w-7xl gap-6 lg:grid-cols-[1.15fr_0.85fr]">
-        <section className="rounded-3xl border border-cyan-500/30 bg-slate-900/40 p-6 shadow-[0_0_45px_rgba(34,211,238,0.15)] backdrop-blur-xl">
+        <section className="rounded-3xl border border-indigo-400/35 bg-slate-900/45 p-6 shadow-[0_0_50px_rgba(99,102,241,0.2)] backdrop-blur-xl">
           <div className="mb-6 flex items-center gap-3">
-            <ShieldCheck className="h-6 w-6 text-cyan-300" />
+            <ShieldCheck className="h-6 w-6 text-indigo-200" />
             <h1 className="text-2xl font-semibold tracking-wide md:text-3xl">
               decentralized ai identity delegator
             </h1>
@@ -317,7 +355,7 @@ export default function Home() {
               onClick={() => setActiveTab("delegator")}
               className={`rounded-lg px-3 py-2 transition ${
                 activeTab === "delegator"
-                  ? "bg-cyan-400/20 text-cyan-200"
+                  ? "bg-indigo-500/25 text-indigo-100"
                   : "text-slate-300 hover:bg-white/5"
               }`}
             >
@@ -328,7 +366,7 @@ export default function Home() {
               onClick={() => setActiveTab("identity-vault")}
               className={`rounded-lg px-3 py-2 transition ${
                 activeTab === "identity-vault"
-                  ? "bg-violet-400/20 text-violet-200"
+                  ? "bg-sky-500/25 text-sky-100"
                   : "text-slate-300 hover:bg-white/5"
               }`}
             >
@@ -337,19 +375,19 @@ export default function Home() {
           </div>
 
           <p className="mb-6 text-sm text-slate-300 md:text-base">
-            In 2126, humans do not type passwords. They authorize personal AI agents with one-time signatures to execute tasks across the web.
+            In 2126, humans never share passwords. They use a government-root identity vault and one-time intent signatures to leash autonomous agents.
           </p>
 
           <div className="mb-6 grid gap-4 md:grid-cols-3">
             <div className="rounded-2xl border border-cyan-400/30 bg-cyan-950/20 p-4">
-              <div className="mb-3 flex items-center gap-2 text-cyan-200">
+              <div className="mb-3 flex items-center gap-2 text-indigo-100">
                 <Wallet className="h-4 w-4" />
                 <span className="text-sm">wallet</span>
               </div>
               <p className="text-xs text-slate-300">{shortAddress(address)}</p>
             </div>
-            <div className="rounded-2xl border border-violet-400/30 bg-violet-950/20 p-4">
-              <div className="mb-3 flex items-center gap-2 text-violet-200">
+            <div className="rounded-2xl border border-sky-400/30 bg-sky-950/20 p-4">
+              <div className="mb-3 flex items-center gap-2 text-sky-100">
                 <KeyRound className="h-4 w-4" />
                 <span className="text-sm">identity score</span>
               </div>
@@ -361,7 +399,7 @@ export default function Home() {
                 <span className="text-sm">agent status</span>
               </div>
               <p className="text-xs text-slate-300">
-                {address ? "ready to receive delegated actions" : "waiting for delegated identity"}
+                {address ? "ready for signed delegation" : "waiting for wallet connection"}
               </p>
             </div>
           </div>
@@ -369,15 +407,15 @@ export default function Home() {
           <button
             type="button"
             onClick={connectWallet}
-            className="mb-8 rounded-xl border border-cyan-300/70 bg-cyan-400/20 px-5 py-3 text-sm font-medium text-cyan-100 transition hover:bg-cyan-400/35"
+            className="mb-8 rounded-xl border border-indigo-300/70 bg-indigo-500/20 px-5 py-3 text-sm font-medium text-indigo-100 transition hover:bg-indigo-500/35"
           >
             connect wallet
           </button>
 
           {activeTab === "delegator" ? (
             <div className="rounded-2xl border border-white/10 bg-black/30 p-5">
-              <h2 className="mb-3 text-lg font-semibold text-cyan-200">ai command interface</h2>
-              <form onSubmit={delegateIdentity} className="space-y-4">
+              <h2 className="mb-3 text-lg font-semibold text-indigo-100">ai command interface</h2>
+              <form onSubmit={delegateIntent} className="space-y-4">
                 <label className="block text-xs uppercase tracking-wider text-slate-400">
                   prompt your agent
                 </label>
@@ -385,33 +423,33 @@ export default function Home() {
                   rows={3}
                   value={command}
                   onChange={(event) => setCommand(event.target.value)}
-                  className="w-full rounded-xl border border-cyan-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-cyan-400"
-                  placeholder="Order me a pizza from CyberPizza"
+                  className="w-full rounded-xl border border-indigo-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-indigo-400"
+                  placeholder="Order Pizza from CyberPizza"
                 />
                 <button
                   type="submit"
                   disabled={isWorking}
                   className="rounded-xl border border-emerald-400/70 bg-emerald-400/20 px-5 py-3 text-sm font-medium text-emerald-100 transition hover:bg-emerald-400/35 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {isWorking ? "delegation in progress..." : "delegate to ai + authenticate"}
+                  {isWorking ? "delegation in progress..." : "sign intent + authenticate"}
                 </button>
               </form>
 
               <div className="mt-6 space-y-3 text-xs">
                 <p className="text-slate-300">
-                  <span className="text-cyan-300">credential status:</span>{" "}
-                  {credential ? "verified credential loaded" : "missing credential"}
+                  <span className="text-indigo-200">identity vault status:</span>{" "}
+                  {govCredential ? "credential loaded" : "missing credential"}
                 </p>
                 <p className="text-slate-300">
-                  <span className="text-cyan-300">last scoped message:</span>{" "}
-                  {lastMessage || "none yet"}
+                  <span className="text-indigo-200">last intent message:</span>{" "}
+                  {lastIntentMessage || "none yet"}
                 </p>
                 <p className="text-slate-300 break-all">
-                  <span className="text-cyan-300">last action signature:</span>{" "}
-                  {lastSignature || "none yet"}
+                  <span className="text-indigo-200">last intent signature:</span>{" "}
+                  {lastIntentSignature || "none yet"}
                 </p>
                 <p className="text-slate-200">
-                  <span className="text-cyan-300">cyberpizza response:</span>{" "}
+                  <span className="text-indigo-200">cyberpizza response:</span>{" "}
                   {apiResult || "awaiting delegated action"}
                 </p>
               </div>
@@ -419,8 +457,11 @@ export default function Home() {
           ) : (
             <div className="rounded-2xl border border-white/10 bg-black/30 p-5">
               <div className="mb-4 flex items-center justify-between">
-                <h2 className="text-lg font-semibold text-violet-200">identity vault</h2>
-                {credential ? (
+                <h2 className="flex items-center gap-2 text-lg font-semibold text-sky-100">
+                  <Landmark className="h-5 w-5" />
+                  identity vault
+                </h2>
+                {govCredential ? (
                   <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-3 py-1 text-xs text-emerald-200">
                     <BadgeCheck className="h-3.5 w-3.5" />
                     verified
@@ -433,49 +474,74 @@ export default function Home() {
                 )}
               </div>
 
-              <form onSubmit={issueCredential} className="space-y-3">
+              <form onSubmit={issueIdentityVaultCredential} className="space-y-3">
                 <input
                   value={name}
                   onChange={(event) => setName(event.target.value)}
-                  placeholder="Name"
-                  className="w-full rounded-xl border border-violet-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-violet-400"
+                  placeholder="name"
+                  className="w-full rounded-xl border border-sky-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-sky-400"
                 />
                 <input
-                  value={age}
-                  onChange={(event) => setAge(event.target.value)}
-                  placeholder="Age"
-                  className="w-full rounded-xl border border-violet-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-violet-400"
+                  type="date"
+                  value={birthday}
+                  onChange={(event) => setBirthday(event.target.value)}
+                  className="w-full rounded-xl border border-sky-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-sky-400"
                 />
-                <textarea
-                  rows={3}
-                  value={shippingAddress}
-                  onChange={(event) => setShippingAddress(event.target.value)}
-                  placeholder="Shipping address"
-                  className="w-full rounded-xl border border-violet-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-violet-400"
+                <input
+                  value={residentialAddress}
+                  onChange={(event) => setResidentialAddress(event.target.value)}
+                  placeholder="address"
+                  className="w-full rounded-xl border border-sky-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-sky-400"
                 />
+                <select
+                  value={gender}
+                  onChange={(event) => setGender(event.target.value as GenderOption)}
+                  className="w-full rounded-xl border border-sky-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-sky-400"
+                >
+                  <option value="female">female</option>
+                  <option value="male">male</option>
+                  <option value="non-binary">non-binary</option>
+                  <option value="prefer-not-to-say">prefer not to say</option>
+                </select>
+                <div className="rounded-xl border border-sky-400/20 bg-sky-950/20 px-4 py-3 text-xs text-sky-100">
+                  computed age: {birthday ? (calculateAgeFromBirthday(birthday) ?? "invalid date") : "n/a"}
+                </div>
                 <button
                   type="submit"
-                  disabled={isIssuingCredential}
-                  className="rounded-xl border border-violet-400/70 bg-violet-400/20 px-5 py-3 text-sm font-medium text-violet-100 transition hover:bg-violet-400/35 disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled={isIssuing}
+                  className="rounded-xl border border-sky-400/70 bg-sky-500/20 px-5 py-3 text-sm font-medium text-sky-100 transition hover:bg-sky-500/35 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {isIssuingCredential ? "issuing credential..." : "verify with global ai notary"}
+                  {isIssuing ? "issuing identity vault credential..." : "issue identity vault credential"}
                 </button>
               </form>
 
               <div className="mt-6 space-y-3 text-xs">
                 <p className="text-slate-300">
-                  <span className="text-violet-300">issuer status:</span>{" "}
-                  {issuerStatus || "awaiting identity submission"}
+                  <span className="text-sky-200">vault status:</span>{" "}
+                  {portalStatus || "awaiting identity submission"}
                 </p>
-                {credential ? (
+                {govCredential ? (
                   <>
                     <p className="text-slate-300">
-                      <span className="text-violet-300">holder:</span>{" "}
-                      {credential.credential.credentialSubject.name}
+                      <span className="text-sky-200">holder:</span> {govCredential.credentialData.name}
+                    </p>
+                    <p className="text-slate-300">
+                      <span className="text-sky-200">birthday:</span>{" "}
+                      {govCredential.credentialData.birthday}
+                    </p>
+                    <p className="text-slate-300">
+                      <span className="text-sky-200">age:</span> {govCredential.credentialData.age}
+                    </p>
+                    <p className="text-slate-300">
+                      <span className="text-sky-200">gender:</span> {govCredential.credentialData.gender}
+                    </p>
+                    <p className="text-slate-300">
+                      <span className="text-sky-200">address:</span>{" "}
+                      {govCredential.credentialData.address}
                     </p>
                     <p className="text-slate-300 break-all">
-                      <span className="text-violet-300">issuer:</span>{" "}
-                      {credential.credential.issuer} ({credential.issuerAddress})
+                      <span className="text-sky-200">government key:</span>{" "}
+                      {govCredential.governmentAddress}
                     </p>
                   </>
                 ) : null}
@@ -484,8 +550,8 @@ export default function Home() {
           )}
         </section>
 
-        <aside className="rounded-3xl border border-fuchsia-500/30 bg-slate-900/40 p-6 shadow-[0_0_45px_rgba(217,70,239,0.15)] backdrop-blur-xl">
-          <h2 className="mb-3 text-lg font-semibold text-fuchsia-200">protocol console</h2>
+        <aside className="rounded-3xl border border-purple-500/35 bg-slate-900/45 p-6 shadow-[0_0_45px_rgba(168,85,247,0.2)] backdrop-blur-xl">
+          <h2 className="mb-3 text-lg font-semibold text-purple-200">protocol console</h2>
           <p className="mb-4 text-xs text-slate-400">
             transparent execution trace for judges
           </p>
