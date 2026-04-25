@@ -1,354 +1,503 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useMemo, useState } from "react";
 import { ethers } from "ethers";
+import {
+  BadgeCheck,
+  Bot,
+  KeyRound,
+  ShieldCheck,
+  ShieldEllipsis,
+  Wallet,
+} from "lucide-react";
 
-type WalletData = Record<string, string>;
+declare global {
+  interface Window {
+    ethereum?: {
+      isMetaMask?: boolean;
+      request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+    };
+  }
+}
+
+type TerminalLevel = "info" | "success" | "error";
+
+type TerminalEntry = {
+  level: TerminalLevel;
+  text: string;
+};
+
+type CredentialSubject = {
+  name: string;
+  age: number;
+  shippingAddress: string;
+};
+
+type VerifiableCredential = {
+  credential: {
+    issuer: string;
+    issuedAt: string;
+    credentialSubject: CredentialSubject;
+  };
+  issuerSignature: string;
+  issuerAddress: string;
+};
+
+type ActiveTab = "delegator" | "identity-vault";
+
+const CREDENTIAL_STORAGE_KEY = "dix_verifiable_credential";
+
+function loadStoredCredential(): VerifiableCredential | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  const stored = window.localStorage.getItem(CREDENTIAL_STORAGE_KEY);
+  if (!stored) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(stored) as VerifiableCredential;
+    if (
+      parsed?.credential?.credentialSubject?.shippingAddress &&
+      parsed?.issuerAddress &&
+      parsed?.issuerSignature
+    ) {
+      return parsed;
+    }
+  } catch {
+    window.localStorage.removeItem(CREDENTIAL_STORAGE_KEY);
+  }
+
+  return null;
+}
+
+function shortAddress(address: string | null): string {
+  if (!address) {
+    return "not connected";
+  }
+  return `${address.slice(0, 6)}...${address.slice(-4)}`;
+}
+
+function makeIdentityScore(address: string | null): number {
+  if (!address) {
+    return 0;
+  }
+  const cleaned = address.toLowerCase().replace("0x", "");
+  const sum = cleaned.split("").reduce((acc, char) => acc + char.charCodeAt(0), 0);
+  return 700 + (sum % 301);
+}
+
+function makeNonce(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export default function Home() {
-  const [wallet, setWallet] = useState<WalletData>({});
-  const [fieldKey, setFieldKey] = useState("");
-  const [fieldValue, setFieldValue] = useState("");
-  const [verifyKey, setVerifyKey] = useState("");
-  const [verifyValue, setVerifyValue] = useState("");
-  const [verifyResult, setVerifyResult] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const [account, setAccount] = useState<string | null>(null);
-  const [chainId, setChainId] = useState<string | null>(null);
-  const [isMetaMaskInstalled, setIsMetaMaskInstalled] = useState(false);
-  const [signature, setSignature] = useState<string | null>(null);
-  const [signatureMessage, setSignatureMessage] = useState<string | null>(null);
-  const [sigVerifyKey, setSigVerifyKey] = useState("");
-  const [sigVerifyValue, setSigVerifyValue] = useState("");
-  const [sigVerifySignature, setSigVerifySignature] = useState("");
-  const [sigVerifyResult, setSigVerifyResult] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ActiveTab>("delegator");
+  const [address, setAddress] = useState<string | null>(null);
+  const [command, setCommand] = useState("Order me a pizza from CyberPizza");
+  const [lastMessage, setLastMessage] = useState<string>("");
+  const [lastSignature, setLastSignature] = useState<string>("");
+  const [apiResult, setApiResult] = useState<string>("");
+  const [credential, setCredential] = useState<VerifiableCredential | null>(() =>
+    loadStoredCredential()
+  );
+  const [name, setName] = useState("");
+  const [age, setAge] = useState("");
+  const [shippingAddress, setShippingAddress] = useState("");
+  const [issuerStatus, setIssuerStatus] = useState(() =>
+    loadStoredCredential()
+      ? "credential restored from identity vault."
+      : ""
+  );
+  const [isIssuingCredential, setIsIssuingCredential] = useState(false);
+  const [isWorking, setIsWorking] = useState(false);
+  const [logs, setLogs] = useState<TerminalEntry[]>([
+    { level: "info", text: "System online. Awaiting wallet handshake..." },
+    ...(loadStoredCredential()
+      ? [{ level: "success" as const, text: "Identity Vault restored a verifiable credential from localStorage." }]
+      : []),
+  ]);
 
-  useEffect(() => {
-    const ethereum = (window as any).ethereum;
-    if (ethereum?.isMetaMask) {
-      setIsMetaMaskInstalled(true);
+  const identityScore = useMemo(() => makeIdentityScore(address), [address]);
 
-      ethereum
-        .request({ method: "eth_accounts" })
-        .then((accounts: string[]) => {
-          if (accounts.length) setAccount(accounts[0]);
-        })
-        .catch(() => undefined);
+  function pushLog(level: TerminalLevel, text: string): void {
+    setLogs((previous) => [...previous, { level, text }]);
+  }
 
-      ethereum
-        .request({ method: "eth_chainId" })
-        .then((chain: string) => setChainId(chain))
-        .catch(() => undefined);
-
-      const handleAccountsChanged = (accounts: string[]) => {
-        setAccount(accounts[0] || null);
-      };
-
-      const handleChainChanged = (chain: string) => {
-        setChainId(chain);
-      };
-
-      ethereum.on("accountsChanged", handleAccountsChanged);
-      ethereum.on("chainChanged", handleChainChanged);
-
-      return () => {
-        ethereum.removeListener("accountsChanged", handleAccountsChanged);
-        ethereum.removeListener("chainChanged", handleChainChanged);
-      };
+  async function connectWallet(): Promise<void> {
+    if (!window.ethereum?.isMetaMask) {
+      pushLog("error", "MetaMask not detected. Install wallet extension.");
+      return;
     }
-  }, []);
 
-  useEffect(() => {
-    fetchWallet();
-  }, []);
-
-  async function fetchWallet() {
     try {
-      const res = await fetch("/api/wallet");
-      const data = await res.json();
-      setWallet(data);
+      pushLog("info", "Opening wallet request...");
+      const accounts = (await window.ethereum.request({
+        method: "eth_requestAccounts",
+      })) as string[];
+
+      const nextAddress = accounts?.[0] ?? null;
+      if (!nextAddress) {
+        pushLog("error", "No wallet account returned.");
+        return;
+      }
+
+      setAddress(nextAddress);
+      pushLog("success", `Wallet connected: ${shortAddress(nextAddress)}`);
+      pushLog("info", `Mock identity score generated: ${makeIdentityScore(nextAddress)}`);
     } catch {
-      setMessage("Unable to load wallet details.");
+      pushLog("error", "Wallet connection rejected by user.");
     }
   }
 
-  async function connectMetaMask() {
-    const ethereum = (window as any).ethereum;
-    if (!ethereum) {
-      setMessage("MetaMask is not installed.");
-      return;
-    }
-
-    try {
-      const accounts: string[] = await ethereum.request({ method: "eth_requestAccounts" });
-      setAccount(accounts[0]);
-      const chain: string = await ethereum.request({ method: "eth_chainId" });
-      setChainId(chain);
-      setMessage("MetaMask connected.");
-    } catch (error) {
-      setMessage("MetaMask connection failed.");
-    }
-  }
-
-  async function handleSave(event: FormEvent<HTMLFormElement>) {
+  async function issueCredential(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (!fieldKey.trim() || !fieldValue.trim()) {
-      setMessage("Enter both a field name and a value.");
+    if (isIssuingCredential) {
       return;
     }
 
-    const payload = { [fieldKey.trim()]: fieldValue.trim() };
-    const response = await fetch("/api/wallet", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-
-    const result = await response.json();
-    if (!response.ok) {
-      setMessage(result.error || "Failed to save wallet field.");
+    const parsedAge = Number(age);
+    if (!name.trim() || !shippingAddress.trim() || !Number.isInteger(parsedAge)) {
+      setIssuerStatus("Enter valid name, age, and shipping address.");
+      pushLog("error", "Identity Vault validation failed before issuer call.");
       return;
     }
 
-    setWallet(result.wallet);
-    setMessage(`Saved ${fieldKey.trim()} successfully.`);
-    setFieldKey("");
-    setFieldValue("");
-  }
-
-  async function handleSignCredential() {
-    if (!account) {
-      setSignatureMessage("Connect MetaMask before signing.");
-      return;
-    }
-    if (!fieldKey.trim() || !fieldValue.trim()) {
-      setSignatureMessage("Enter a field name and value to sign.");
-      return;
-    }
+    setIsIssuingCredential(true);
+    setIssuerStatus("");
 
     try {
-      const ethereum = (window as any).ethereum;
-      const provider = new ethers.BrowserProvider(ethereum);
+      pushLog("info", "Submitting identity data to Global AI Notary...");
+      const response = await fetch("/api/issuer/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: name.trim(),
+          age: parsedAge,
+          shippingAddress: shippingAddress.trim(),
+        }),
+      });
+
+      const result = (await response.json()) as {
+        credential?: VerifiableCredential["credential"];
+        issuerSignature?: string;
+        issuerAddress?: string;
+        error?: string;
+      };
+
+      if (!response.ok || !result.credential || !result.issuerSignature || !result.issuerAddress) {
+        const errorText = result.error ?? "Issuer failed to create credential.";
+        setIssuerStatus(errorText);
+        pushLog("error", `Issuer verification failed: ${errorText}`);
+        return;
+      }
+
+      const nextCredential: VerifiableCredential = {
+        credential: result.credential,
+        issuerSignature: result.issuerSignature,
+        issuerAddress: result.issuerAddress,
+      };
+
+      localStorage.setItem(CREDENTIAL_STORAGE_KEY, JSON.stringify(nextCredential));
+      setCredential(nextCredential);
+      setIssuerStatus("Verifiable credential minted and stored in Identity Vault.");
+      pushLog("success", "Issuer signed credential payload.");
+      pushLog("success", `Credential stored locally with issuer ${shortAddress(result.issuerAddress)}.`);
+    } catch {
+      setIssuerStatus("Network error while contacting issuer.");
+      pushLog("error", "Issuer request failed due to network or runtime error.");
+    } finally {
+      setIsIssuingCredential(false);
+    }
+  }
+
+  async function delegateIdentity(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (isWorking) {
+      return;
+    }
+    if (!address) {
+      pushLog("error", "connect wallet before delegating.");
+      return;
+    }
+    if (!command.trim()) {
+      pushLog("error", "chat command cannot be empty.");
+      return;
+    }
+    if (!window.ethereum) {
+      pushLog("error", "ethereum provider unavailable.");
+      return;
+    }
+    if (!credential) {
+      pushLog("error", "no verifiable credential found. issue one in identity vault.");
+      setApiResult("Missing verifiable credential. Open Identity Vault first.");
+      return;
+    }
+
+    setIsWorking(true);
+    setApiResult("");
+
+    const nonce = makeNonce();
+    const scopedMessage = `Authorize AI Agent to log into CyberPizza. Action: ${command.trim()}. Nonce: ${nonce}`;
+    setLastMessage(scopedMessage);
+
+    try {
+      pushLog("info", "Requesting signature from wallet...");
+      pushLog("info", `Message scope: ${scopedMessage}`);
+      const provider = new ethers.BrowserProvider(window.ethereum);
       const signer = await provider.getSigner();
-      const message = `IdentityCredential:${fieldKey.trim()}:${fieldValue.trim()}`;
-      const signed = await signer.signMessage(message);
-      setSignature(signed);
-      setSignatureMessage(`Signed ${fieldKey.trim()} with MetaMask.`);
-    } catch (error) {
-      setSignatureMessage("MetaMask signing failed.");
+      const signature = await signer.signMessage(scopedMessage);
+      setLastSignature(signature);
+      pushLog("success", `Signature generated: ${signature.slice(0, 18)}...`);
+      pushLog("info", "Loading verifiable credential from local identity vault...");
+      pushLog(
+        "info",
+        `Credential subject loaded for ${credential.credential.credentialSubject.name}.`
+      );
+      pushLog("info", "Sending payload to CyberPizza API...");
+
+      const response = await fetch("/api/cyberpizza/authenticate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          message: scopedMessage,
+          actionSignature: signature,
+          address,
+          credential,
+        }),
+      });
+
+      const result = (await response.json()) as { message?: string; error?: string };
+      if (!response.ok) {
+        const errorText = result.error ?? "Authentication failed.";
+        setApiResult(errorText);
+        pushLog("error", `Verification failed: ${errorText}`);
+        return;
+      }
+
+      const successText = result.message ?? "Authentication successful.";
+      setApiResult(successText);
+      pushLog("success", "Action signature verified against connected wallet.");
+      pushLog("success", "Credential signature verified against issuer address.");
+      pushLog("success", "CyberPizza accepted delegated identity.");
+    } catch {
+      setApiResult("Signing failed or request aborted.");
+      pushLog("error", "Operation aborted before verification.");
+    } finally {
+      setIsWorking(false);
     }
   }
 
-  async function handleVerify(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!verifyKey.trim() || !verifyValue.trim()) {
-      setVerifyResult("Enter both verify key and value.");
-      return;
-    }
-
-    const response = await fetch(
-      `/api/wallet/verify?key=${encodeURIComponent(verifyKey.trim())}&value=${encodeURIComponent(verifyValue.trim())}`
-    );
-    const result = await response.json();
-    if (!response.ok) {
-      setVerifyResult(result.error || "Verification failed.");
-      return;
-    }
-
-    setVerifyResult(
-      result.verified
-        ? `Verified: ${verifyKey.trim()} matches wallet value.`
-        : `Not verified: wallet value is ${result.actual ?? "missing"}.`
-    );
-  }
-
-  async function handleVerifySignature(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!sigVerifyKey.trim() || !sigVerifyValue.trim() || !sigVerifySignature.trim()) {
-      setSigVerifyResult("Provide key, value, and signature to verify.");
-      return;
-    }
-
-    const response = await fetch("/api/wallet/verify-signature", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        key: sigVerifyKey.trim(),
-        value: sigVerifyValue.trim(),
-        signature: sigVerifySignature.trim(),
-      }),
-    });
-    const result = await response.json();
-    if (!response.ok) {
-      setSigVerifyResult(result.error || "Signature verification failed.");
-      return;
-    }
-
-    if (result.verified) {
-      setSigVerifyResult(`Signature verified for address ${result.recoveredAddress}.`);
-    } else {
-      setSigVerifyResult(`Signature invalid. Recovered ${result.recoveredAddress ?? "none"}.`);
-    }
-  }
+  const logStyles: Record<TerminalLevel, string> = {
+    info: "text-cyan-300",
+    success: "text-emerald-300",
+    error: "text-rose-300",
+  };
 
   return (
-    <div className="min-h-screen bg-zinc-50 px-6 py-10 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <div className="mx-auto max-w-5xl space-y-10">
-        <section className="rounded-3xl bg-white/90 p-8 shadow-xl ring-1 ring-slate-200 dark:bg-slate-900 dark:ring-slate-700">
-          <div className="flex flex-col gap-6 md:flex-row md:items-center md:justify-between">
-            <div>
-              <h1 className="text-3xl font-semibold">Digital Identity Wallet</h1>
-              <p className="mt-3 max-w-2xl text-base text-slate-600 dark:text-slate-300">
-                Connect MetaMask, add identity fields like <strong>name: mark</strong>, sign them with your wallet, and verify signatures from external services.
+    <main className="min-h-screen bg-[#060714] px-4 py-8 text-slate-100 md:px-8">
+      <div className="mx-auto grid w-full max-w-7xl gap-6 lg:grid-cols-[1.15fr_0.85fr]">
+        <section className="rounded-3xl border border-cyan-500/30 bg-slate-900/40 p-6 shadow-[0_0_45px_rgba(34,211,238,0.15)] backdrop-blur-xl">
+          <div className="mb-6 flex items-center gap-3">
+            <ShieldCheck className="h-6 w-6 text-cyan-300" />
+            <h1 className="text-2xl font-semibold tracking-wide md:text-3xl">
+              decentralized ai identity delegator
+            </h1>
+          </div>
+
+          <div className="mb-6 inline-flex rounded-xl border border-white/10 bg-black/20 p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setActiveTab("delegator")}
+              className={`rounded-lg px-3 py-2 transition ${
+                activeTab === "delegator"
+                  ? "bg-cyan-400/20 text-cyan-200"
+                  : "text-slate-300 hover:bg-white/5"
+              }`}
+            >
+              ai delegator
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("identity-vault")}
+              className={`rounded-lg px-3 py-2 transition ${
+                activeTab === "identity-vault"
+                  ? "bg-violet-400/20 text-violet-200"
+                  : "text-slate-300 hover:bg-white/5"
+              }`}
+            >
+              identity vault
+            </button>
+          </div>
+
+          <p className="mb-6 text-sm text-slate-300 md:text-base">
+            In 2126, humans do not type passwords. They authorize personal AI agents with one-time signatures to execute tasks across the web.
+          </p>
+
+          <div className="mb-6 grid gap-4 md:grid-cols-3">
+            <div className="rounded-2xl border border-cyan-400/30 bg-cyan-950/20 p-4">
+              <div className="mb-3 flex items-center gap-2 text-cyan-200">
+                <Wallet className="h-4 w-4" />
+                <span className="text-sm">wallet</span>
+              </div>
+              <p className="text-xs text-slate-300">{shortAddress(address)}</p>
+            </div>
+            <div className="rounded-2xl border border-violet-400/30 bg-violet-950/20 p-4">
+              <div className="mb-3 flex items-center gap-2 text-violet-200">
+                <KeyRound className="h-4 w-4" />
+                <span className="text-sm">identity score</span>
+              </div>
+              <p className="text-xl font-semibold">{identityScore}</p>
+            </div>
+            <div className="rounded-2xl border border-emerald-400/30 bg-emerald-950/20 p-4">
+              <div className="mb-3 flex items-center gap-2 text-emerald-200">
+                <Bot className="h-4 w-4" />
+                <span className="text-sm">agent status</span>
+              </div>
+              <p className="text-xs text-slate-300">
+                {address ? "ready to receive delegated actions" : "waiting for delegated identity"}
               </p>
             </div>
-            <div className="space-y-3 rounded-3xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
-              <p className="text-sm font-medium text-slate-700 dark:text-slate-300">MetaMask</p>
-              <p className="text-sm text-slate-600 dark:text-slate-400">Status: {account ? "Connected" : isMetaMaskInstalled ? "Not connected" : "Not installed"}</p>
-              <p className="text-sm text-slate-600 dark:text-slate-400">Account: {account ?? "—"}</p>
-              <p className="text-sm text-slate-600 dark:text-slate-400">Chain: {chainId ?? "—"}</p>
-              <button
-                className="w-full rounded-2xl bg-slate-900 px-5 py-3 text-white transition hover:bg-slate-700"
-                onClick={connectMetaMask}
-                type="button"
-              >
-                Connect MetaMask
-              </button>
-            </div>
           </div>
-        </section>
 
-        <section className="grid gap-6 xl:grid-cols-[1.2fr,0.85fr]">
-          <div className="space-y-6 rounded-3xl bg-white/90 p-8 shadow-xl ring-1 ring-slate-200 dark:bg-slate-900 dark:ring-slate-700">
-            <div className="grid gap-6 md:grid-cols-2">
-              <div className="rounded-3xl bg-slate-100 p-6 dark:bg-slate-800">
-                <h2 className="text-xl font-semibold">Add or update wallet field</h2>
-                <form className="mt-4 space-y-4" onSubmit={handleSave}>
-                  <label className="block text-sm font-medium">Field</label>
-                  <input
-                    value={fieldKey}
-                    onChange={(event) => setFieldKey(event.target.value)}
-                    placeholder="name"
-                    className="w-full rounded-2xl border border-slate-300 px-4 py-3 text-slate-900 focus:border-slate-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  />
-                  <label className="block text-sm font-medium">Value</label>
-                  <input
-                    value={fieldValue}
-                    onChange={(event) => setFieldValue(event.target.value)}
-                    placeholder="mark"
-                    className="w-full rounded-2xl border border-slate-300 px-4 py-3 text-slate-900 focus:border-slate-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  />
-                  <div className="flex flex-wrap gap-3">
-                    <button className="rounded-2xl bg-slate-900 px-5 py-3 text-white transition hover:bg-slate-700" type="submit">
-                      Save field
-                    </button>
-                    <button
-                      className="rounded-2xl border border-slate-300 bg-white px-5 py-3 text-slate-900 transition hover:border-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                      onClick={handleSignCredential}
-                      type="button"
-                    >
-                      Sign with MetaMask
-                    </button>
-                  </div>
-                </form>
-                {signatureMessage ? <p className="mt-4 text-sm text-slate-700 dark:text-slate-300">{signatureMessage}</p> : null}
-                {signature ? (
-                  <div className="mt-4 rounded-3xl bg-slate-50 p-4 text-sm text-slate-800 dark:bg-slate-950 dark:text-slate-200">
-                    <p className="font-medium">Last signature</p>
-                    <p className="break-all text-xs">{signature}</p>
-                  </div>
-                ) : null}
-              </div>
+          <button
+            type="button"
+            onClick={connectWallet}
+            className="mb-8 rounded-xl border border-cyan-300/70 bg-cyan-400/20 px-5 py-3 text-sm font-medium text-cyan-100 transition hover:bg-cyan-400/35"
+          >
+            connect wallet
+          </button>
 
-              <div className="rounded-3xl bg-slate-100 p-6 dark:bg-slate-800">
-                <h2 className="text-xl font-semibold">Verify field</h2>
-                <form className="mt-4 space-y-4" onSubmit={handleVerify}>
-                  <label className="block text-sm font-medium">Verify key</label>
-                  <input
-                    value={verifyKey}
-                    onChange={(event) => setVerifyKey(event.target.value)}
-                    placeholder="name"
-                    className="w-full rounded-2xl border border-slate-300 px-4 py-3 text-slate-900 focus:border-slate-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  />
-                  <label className="block text-sm font-medium">Verify value</label>
-                  <input
-                    value={verifyValue}
-                    onChange={(event) => setVerifyValue(event.target.value)}
-                    placeholder="mark"
-                    className="w-full rounded-2xl border border-slate-300 px-4 py-3 text-slate-900 focus:border-slate-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  />
-                  <button className="rounded-2xl bg-slate-900 px-5 py-3 text-white transition hover:bg-slate-700" type="submit">
-                    Verify field
-                  </button>
-                </form>
-                {verifyResult ? <p className="mt-4 text-sm text-slate-700 dark:text-slate-300">{verifyResult}</p> : null}
-              </div>
-            </div>
-
-            <div className="rounded-3xl bg-slate-100 p-6 dark:bg-slate-800">
-              <h2 className="text-xl font-semibold">Verify signature</h2>
-              <form className="mt-4 space-y-4" onSubmit={handleVerifySignature}>
-                <label className="block text-sm font-medium">Field key</label>
-                <input
-                  value={sigVerifyKey}
-                  onChange={(event) => setSigVerifyKey(event.target.value)}
-                  placeholder="name"
-                  className="w-full rounded-2xl border border-slate-300 px-4 py-3 text-slate-900 focus:border-slate-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
-                <label className="block text-sm font-medium">Field value</label>
-                <input
-                  value={sigVerifyValue}
-                  onChange={(event) => setSigVerifyValue(event.target.value)}
-                  placeholder="mark"
-                  className="w-full rounded-2xl border border-slate-300 px-4 py-3 text-slate-900 focus:border-slate-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
-                <label className="block text-sm font-medium">Signature</label>
+          {activeTab === "delegator" ? (
+            <div className="rounded-2xl border border-white/10 bg-black/30 p-5">
+              <h2 className="mb-3 text-lg font-semibold text-cyan-200">ai command interface</h2>
+              <form onSubmit={delegateIdentity} className="space-y-4">
+                <label className="block text-xs uppercase tracking-wider text-slate-400">
+                  prompt your agent
+                </label>
                 <textarea
-                  value={sigVerifySignature}
-                  onChange={(event) => setSigVerifySignature(event.target.value)}
-                  placeholder="Paste MetaMask signature here"
-                  rows={4}
-                  className="w-full rounded-2xl border border-slate-300 px-4 py-3 text-slate-900 focus:border-slate-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  rows={3}
+                  value={command}
+                  onChange={(event) => setCommand(event.target.value)}
+                  className="w-full rounded-xl border border-cyan-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-cyan-400"
+                  placeholder="Order me a pizza from CyberPizza"
                 />
-                <button className="rounded-2xl bg-slate-900 px-5 py-3 text-white transition hover:bg-slate-700" type="submit">
-                  Verify signature
+                <button
+                  type="submit"
+                  disabled={isWorking}
+                  className="rounded-xl border border-emerald-400/70 bg-emerald-400/20 px-5 py-3 text-sm font-medium text-emerald-100 transition hover:bg-emerald-400/35 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {isWorking ? "delegation in progress..." : "delegate to ai + authenticate"}
                 </button>
               </form>
-              {sigVerifyResult ? <p className="mt-4 text-sm text-slate-700 dark:text-slate-300">{sigVerifyResult}</p> : null}
-            </div>
-          </div>
 
-          <div className="rounded-3xl bg-white/90 p-8 shadow-xl ring-1 ring-slate-200 dark:bg-slate-900 dark:ring-slate-700">
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <h2 className="text-2xl font-semibold">Current Wallet</h2>
-                <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-                  These identity fields are stored in the wallet backend and can be verified by external services.
+              <div className="mt-6 space-y-3 text-xs">
+                <p className="text-slate-300">
+                  <span className="text-cyan-300">credential status:</span>{" "}
+                  {credential ? "verified credential loaded" : "missing credential"}
+                </p>
+                <p className="text-slate-300">
+                  <span className="text-cyan-300">last scoped message:</span>{" "}
+                  {lastMessage || "none yet"}
+                </p>
+                <p className="text-slate-300 break-all">
+                  <span className="text-cyan-300">last action signature:</span>{" "}
+                  {lastSignature || "none yet"}
+                </p>
+                <p className="text-slate-200">
+                  <span className="text-cyan-300">cyberpizza response:</span>{" "}
+                  {apiResult || "awaiting delegated action"}
                 </p>
               </div>
-              <code className="rounded-2xl bg-slate-100 px-3 py-1 text-xs text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                GET /api/wallet
-              </code>
             </div>
+          ) : (
+            <div className="rounded-2xl border border-white/10 bg-black/30 p-5">
+              <div className="mb-4 flex items-center justify-between">
+                <h2 className="text-lg font-semibold text-violet-200">identity vault</h2>
+                {credential ? (
+                  <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-3 py-1 text-xs text-emerald-200">
+                    <BadgeCheck className="h-3.5 w-3.5" />
+                    verified
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-2 rounded-full border border-slate-500/40 bg-slate-500/20 px-3 py-1 text-xs text-slate-300">
+                    <ShieldEllipsis className="h-3.5 w-3.5" />
+                    unverified
+                  </span>
+                )}
+              </div>
 
-            <div className="mt-6 space-y-3">
-              {Object.keys(wallet).length === 0 ? (
-                <p className="text-slate-600 dark:text-slate-400">No wallet fields saved yet.</p>
-              ) : (
-                Object.entries(wallet).map(([key, value]) => (
-                  <div key={key} className="rounded-3xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
-                    <p className="text-sm text-slate-500 dark:text-slate-400">{key}</p>
-                    <p className="mt-1 text-lg font-medium text-slate-900 dark:text-slate-100">{value}</p>
-                  </div>
-                ))
-              )}
+              <form onSubmit={issueCredential} className="space-y-3">
+                <input
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder="Name"
+                  className="w-full rounded-xl border border-violet-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-violet-400"
+                />
+                <input
+                  value={age}
+                  onChange={(event) => setAge(event.target.value)}
+                  placeholder="Age"
+                  className="w-full rounded-xl border border-violet-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-violet-400"
+                />
+                <textarea
+                  rows={3}
+                  value={shippingAddress}
+                  onChange={(event) => setShippingAddress(event.target.value)}
+                  placeholder="Shipping address"
+                  className="w-full rounded-xl border border-violet-700/60 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-violet-400"
+                />
+                <button
+                  type="submit"
+                  disabled={isIssuingCredential}
+                  className="rounded-xl border border-violet-400/70 bg-violet-400/20 px-5 py-3 text-sm font-medium text-violet-100 transition hover:bg-violet-400/35 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {isIssuingCredential ? "issuing credential..." : "verify with global ai notary"}
+                </button>
+              </form>
+
+              <div className="mt-6 space-y-3 text-xs">
+                <p className="text-slate-300">
+                  <span className="text-violet-300">issuer status:</span>{" "}
+                  {issuerStatus || "awaiting identity submission"}
+                </p>
+                {credential ? (
+                  <>
+                    <p className="text-slate-300">
+                      <span className="text-violet-300">holder:</span>{" "}
+                      {credential.credential.credentialSubject.name}
+                    </p>
+                    <p className="text-slate-300 break-all">
+                      <span className="text-violet-300">issuer:</span>{" "}
+                      {credential.credential.issuer} ({credential.issuerAddress})
+                    </p>
+                  </>
+                ) : null}
+              </div>
             </div>
-            <div className="mt-6 rounded-3xl bg-slate-100 p-4 text-sm text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-              Try verifying from another service with <code className="rounded bg-slate-200 px-1 py-0.5">/api/wallet/verify?key=name&value=mark</code> or verify a signature with <code className="rounded bg-slate-200 px-1 py-0.5">POST /api/wallet/verify-signature</code>.
-            </div>
-          </div>
+          )}
         </section>
+
+        <aside className="rounded-3xl border border-fuchsia-500/30 bg-slate-900/40 p-6 shadow-[0_0_45px_rgba(217,70,239,0.15)] backdrop-blur-xl">
+          <h2 className="mb-3 text-lg font-semibold text-fuchsia-200">protocol console</h2>
+          <p className="mb-4 text-xs text-slate-400">
+            transparent execution trace for judges
+          </p>
+          <div className="h-[620px] overflow-y-auto rounded-xl border border-white/10 bg-black/60 p-4 font-mono text-xs leading-6">
+            {logs.map((entry, index) => (
+              <div key={`${entry.text}-${index}`} className={logStyles[entry.level]}>
+                [{entry.level.toUpperCase()}] {entry.text}
+              </div>
+            ))}
+          </div>
+        </aside>
       </div>
-    </div>
+    </main>
   );
 }
